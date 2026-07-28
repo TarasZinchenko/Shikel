@@ -1,0 +1,253 @@
+﻿import subprocess
+import sys
+import re
+import time
+import os
+import threading
+from queue import Queue
+import speech_recognition as sr
+
+llama_path = '/data/data/com.termux/files/home/llama.cpp/build_vulkan/bin/llama-cli'
+model_path = '/data/data/com.termux/files/home/models/Llama-3.2-3B-Abliterated-Q4.gguf'
+piper_path = '/data/data/com.termux/files/home/piper/piper'
+voice_path = '/data/data/com.termux/files/home/models/ru_RU-irina-medium.onnx'
+espeak_data = '/data/data/com.termux/files/usr/share/espeak-ng-data'
+
+is_speaking = False
+
+def clean_text(text):
+    text = re.sub(r'<\|.*?\|>', '', text)
+    clean = re.sub(r'[*#\"\'_\[\]()<>\/|\\-]', '', text).strip()
+    return clean
+
+def normalize_for_wake(text):
+    return re.sub(r'[^а-яa-z0-9 ]+', ' ', text.lower()).strip()
+
+def has_wake_word(text):
+    normalized = normalize_for_wake(text)
+    variants = [
+        'тест', 'шик', 'шикель', 'шикел', 'шикелька', 'шек', 'шекель', 'шекел', 'шрек',
+        'чика', 'shik', 'shikel', 'shekel', 'sheckel', 'shek', 'chic', 'sheek'
+    ]
+    return any(v in normalized for v in variants)
+
+def strip_wake_word(text):
+    cleaned = re.sub(
+        r'\b(тест|шикелька|шикель|шикел|шекель|шекел|шек|шик|шрек|чика|shikel|shekel|sheckel|shek|shik|chic|sheek)\b',
+        '',
+        text,
+        flags=re.IGNORECASE
+    )
+    return re.sub(r'\s+', ' ', cleaned).strip()
+
+def llm_worker(user_prompt, text_queue):
+    import codecs
+    sys_prompt = 'Твое имя Шикель. Отвечай коротко в 2-4 предложения. без эмоций в скобках.'
+    cmd = ['taskset', '-c', '4-7', llama_path, '-m', model_path, '-c', '1024', '-sys', sys_prompt, '-p', user_prompt, '-n', '512', '--temp', '0.7']
+    
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    decoder = codecs.getincrementaldecoder('utf-8')()
+
+    sentence_buf = ''
+    sent_count = 0
+    
+    # Flags state machine
+    past_prompt = False
+    
+    # We will accumulate full output to find the end of the user prompt echo
+    # The banner ends with '> user_prompt'
+    # So we wait for '> ' + user_prompt
+    
+    while True:
+        b = proc.stdout.read(1)
+        if not b:
+            break
+        
+        char = decoder.decode(b)
+        if not char:
+            continue
+            
+        sentence_buf += char
+        
+        if not past_prompt:
+            if '> ' + user_prompt in sentence_buf:
+                past_prompt = True
+                sentence_buf = '' # Clear the buffer!
+            continue
+            
+        # Stop at the next prompt
+        if sentence_buf.endswith('\\n> '):
+            break
+            
+        if char in ['.', '!', '?']:
+            clean = clean_text(sentence_buf)
+            
+            if len(clean) > 2:
+                print(' [Sent to PIPER]:', clean)
+                text_queue.put(clean)
+                sent_count += 1
+            
+            sentence_buf = ''
+            
+            if sent_count >= 4:
+                break
+
+    clean = clean_text(sentence_buf.replace('\\n> ', ''))
+    if len(clean) > 2 and sent_count < 4:
+        print(' [Sent to PIPER]:', clean)
+        text_queue.put(clean)
+
+    text_queue.put(None)
+    try:
+        proc.kill()
+        proc.wait(timeout=2)
+    except:
+        pass
+
+def tts_worker(text_queue, audio_queue):
+    idx = 0
+    while True:
+        text = text_queue.get()
+        if text is None:
+            audio_queue.put(None)
+            break
+        wav = f'/data/data/com.termux/files/home/s_{idx}.wav'
+        p = subprocess.run(
+            ['grun', piper_path, '-m', voice_path, '--espeak_data', espeak_data, '-f', wav],
+            input=text + '.',
+            text=True,
+            stderr=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL
+        )
+
+        # If Piper fails or writes an empty file, fallback to Android TTS instead of going silent.
+        if p.returncode != 0 or (not os.path.exists(wav)) or os.path.getsize(wav) < 1024:
+            print(' [TTS fallback] Piper failed, using termux-tts-speak')
+            safe_text = text.replace('"', ' ')
+            os.system(f'termux-tts-speak "{safe_text}"')
+            os.system(f'rm -f {wav}')
+        else:
+            audio_queue.put(wav)
+        idx += 1
+
+def play_worker(audio_queue):
+    while True:
+        wav = audio_queue.get()
+        if wav is None:
+            break
+        if not os.path.exists(wav):
+            continue
+        subprocess.run(['termux-media-player', 'play', wav], stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        while True:
+            time.sleep(0.1)
+            chk = subprocess.run(['termux-media-player', 'info'], capture_output=True, text=True).stdout
+            if 'Playing' not in chk:
+                break
+        os.system(f'rm -f {wav}')
+
+def run_pipeline(user_prompt):
+    global is_speaking
+    os.system('rm -f /data/data/com.termux/files/home/s_*.wav')
+    text_queue = Queue()
+    audio_queue = Queue()
+    
+    t_llm = threading.Thread(target=llm_worker, args=(user_prompt, text_queue))
+    t_tts = threading.Thread(target=tts_worker, args=(text_queue, audio_queue))
+    t_play = threading.Thread(target=play_worker, args=(audio_queue,))
+    
+    t_llm.start()
+    t_tts.start()
+    t_play.start()
+    
+    t_llm.join()
+    t_tts.join()
+    t_play.join()
+    print('\n[Pipeline Finished]')
+
+listen_loop_counter = 0
+def listen_loop():
+    global is_speaking
+    global listen_loop_counter
+    r = sr.Recognizer()
+    print('Shikel Voice Assistant is now listening into the void forever...')
+    while True:
+        if is_speaking:
+            time.sleep(1)
+            continue
+            
+        listen_loop_counter += 1
+        aac_file = f'/data/data/com.termux/files/home/listen_{listen_loop_counter}.aac'
+        wav_file = f'/data/data/com.termux/files/home/listen_{listen_loop_counter}.wav'
+
+        print('[Listening 3 seconds...]')
+        os.system('termux-microphone-record -q >/dev/null 2>&1')
+        time.sleep(0.3)
+        os.system(f'termux-microphone-record -l 3 -e aac -f {aac_file} >/dev/null 2>&1')
+        time.sleep(3.5)
+        
+        if is_speaking:
+            continue
+            
+        os.system(f'ffmpeg -y -i {aac_file} {wav_file} 2>/dev/null')
+        text = ''
+        try:
+            with sr.AudioFile(wav_file) as s:
+                audio = r.record(s)
+            text = r.recognize_google(audio, language='ru-RU').lower()
+            print(' Heard:', text)
+        except sr.UnknownValueError:
+            print(' *(silence)*')
+        except Exception as e:
+            print(' [STT error]:', e)
+            time.sleep(1)
+        
+        os.system(f'rm -f {aac_file} {wav_file}')
+        
+        # Wake word triggers:
+        normalized_heard = normalize_for_wake(text)
+        print(' Heard(normalized):', normalized_heard)
+        if has_wake_word(text):
+            print('\n*** WAKE WORD DETECTED! ***\n')
+            is_speaking = True
+            
+            prompt = strip_wake_word(text)
+            
+            if len(prompt) < 4:
+                 print('\n[Awake but no question detected. Asking user...]')
+                 os.system('termux-microphone-record -q >/dev/null 2>&1')
+                 # Speak instantly via Termux TTS
+                 os.system('termux-tts-speak "Слушаю вас"')
+                 time.sleep(1) # Let the prompt play
+                 
+                 print('[Recording follow-up question for 4 seconds...]')
+                 follow_up_aac = '/data/data/com.termux/files/home/follow_up.aac'
+                 follow_up_wav = '/data/data/com.termux/files/home/follow_up.wav'
+                 os.system('termux-microphone-record -q >/dev/null 2>&1')
+                 os.system(f'termux-microphone-record -l 4 -e aac -f {follow_up_aac} >/dev/null 2>&1')
+                 time.sleep(4.5)
+                 os.system(f'ffmpeg -y -i {follow_up_aac} {follow_up_wav} 2>/dev/null')
+                 
+                 try:
+                     with sr.AudioFile(follow_up_wav) as s:
+                         audio = r.record(s)
+                     prompt = r.recognize_google(audio, language='ru-RU').lower()
+                     print(' Follow-up heard:', prompt)
+                 except Exception as e:
+                     print(' *(no follow-up detected)*')
+                     print(' [Follow-up STT error]:', e)
+                     is_speaking = False
+                     continue
+                 finally:
+                     os.system(f'rm -f {follow_up_aac} {follow_up_wav} /data/data/com.termux/files/home/s_listen.wav')
+                     
+                 if len(prompt) < 2:
+                     is_speaking = False
+                     continue
+                 
+            os.system('termux-microphone-record -q >/dev/null 2>&1')
+            run_pipeline(prompt)
+            print('\n*** WAKE PIPELINE FINISHED... RESUMING LISTEN ***\n')
+            is_speaking = False
+
+if __name__ == '__main__':
+    listen_loop()
